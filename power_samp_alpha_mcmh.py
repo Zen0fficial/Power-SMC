@@ -1,4 +1,4 @@
-"""Run bank-based Monte Carlo MH alpha sampling on a batch of question/answer pairs."""
+"""Run latent-CoT banked Monte Carlo MH alpha sampling on local QA data."""
 
 import argparse
 import json
@@ -7,12 +7,12 @@ import os
 import torch
 import transformers
 
-from alpha_mcmh_utils import (
-    AlphaMCMHConfig,
-    build_alpha_observations,
-    load_qa_examples,
+from latent_cot_alpha import (
+    LatentAlphaConfig,
+    build_prompted_examples,
+    load_local_qa,
     resolve_model_name,
-    run_alpha_mcmh_sampler,
+    run_latent_alpha_sampler,
 )
 
 
@@ -30,7 +30,7 @@ def enable_hf_offline_mode() -> None:
 
 def _parse_args():
     parser = argparse.ArgumentParser(
-        description="Sample alpha with reusable Power-SMC particle banks for a batch of observed question/answer pairs."
+        description="Sample alpha with reusable Power-SMC banks and latent CoT draws for local question/answer pairs."
     )
     parser.add_argument(
         "--data_path",
@@ -83,6 +83,12 @@ def _parse_args():
         type=int,
         default=8,
         help="Number of examples from the dataset to use.",
+    )
+    parser.add_argument(
+        "--offset",
+        type=int,
+        default=0,
+        help="Number of examples to skip before taking --num_examples.",
     )
     parser.add_argument(
         "--device",
@@ -155,22 +161,45 @@ def _parse_args():
         default=0.5,
         help="Refresh accepted banks whose reweighted ESS falls below this fraction of bank_particles.",
     )
+    parser.add_argument(
+        "--latent_refresh_ess_threshold",
+        type=float,
+        default=0.05,
+        help="Refresh banks whose answer-likelihood latent ESS falls below this fraction of bank_particles. Set 0 to disable.",
+    )
     parser.add_argument("--block_size", type=int, default=64)
     parser.add_argument("--alpha_ramp_tokens", type=int, default=400)
     parser.add_argument("--min_new_tokens", type=int, default=0)
     parser.add_argument(
-        "--append_eos_to_observed",
-        dest="append_eos_to_observed",
-        action="store_true",
-        help="Append EOS when scoring observed answers.",
+        "--answer_template",
+        type=str,
+        default="\nFinal answer: {answer}",
+        help="Template used to teacher-force the observed answer after a sampled CoT prefix. Use {answer} as placeholder.",
     )
     parser.add_argument(
-        "--no-append_eos_to_observed",
-        dest="append_eos_to_observed",
-        action="store_false",
-        help="Do not append EOS when scoring observed answers.",
+        "--append_eos_to_answer",
+        dest="append_eos_to_answer",
+        action="store_true",
+        help="Append EOS when scoring latent CoT plus observed answer.",
     )
-    parser.set_defaults(append_eos_to_observed=True)
+    parser.add_argument(
+        "--no-append_eos_to_answer",
+        dest="append_eos_to_answer",
+        action="store_false",
+        help="Do not append EOS when scoring latent CoT plus observed answer.",
+    )
+    parser.set_defaults(append_eos_to_answer=True)
+    parser.add_argument(
+        "--latent_split_markers",
+        type=str,
+        default="\\boxed,Final answer:,final answer:,The final answer is,the final answer is,The answer is,the answer is,Answer:",
+        help="Comma-separated markers used to split generated completions into latent CoT prefix and generated answer span.",
+    )
+    parser.add_argument(
+        "--store_latent_text_in_trace",
+        action="store_true",
+        help="Store selected latent CoT text in the JSON trace. This can make outputs large.",
+    )
     return parser.parse_args()
 
 
@@ -179,9 +208,10 @@ def main():
     model_name = resolve_model_name(args.model, args.model_id)
     if args.offline:
         enable_hf_offline_mode()
-    examples = load_qa_examples(
+    examples = load_local_qa(
         args.data_path,
         limit=args.num_examples,
+        offset=args.offset,
         question_key=args.question_key,
         answer_key=args.answer_key,
     )
@@ -199,17 +229,16 @@ def main():
     ).to(args.device)
     model.eval()
 
-    observations = build_alpha_observations(
-        model,
+    prompted = build_prompted_examples(
         tokenizer,
         examples,
         model_key=args.model,
         cot=args.cot,
-        append_eos=args.append_eos_to_observed,
+        device=torch.device(args.device),
         progress=True,
     )
 
-    cfg = AlphaMCMHConfig(
+    cfg = LatentAlphaConfig(
         initial_alpha=args.initial_alpha,
         num_steps=args.num_steps,
         proposal_std=args.proposal_std,
@@ -220,17 +249,23 @@ def main():
         prior_std=args.prior_std,
         max_new_tokens=args.max_new_tokens,
         bank_particles=args.bank_particles,
-        ess_threshold=args.ess_threshold,
-        refresh_ess_threshold=args.refresh_ess_threshold,
+        smc_ess_threshold=args.ess_threshold,
+        alpha_refresh_ess_threshold=args.refresh_ess_threshold,
+        latent_refresh_ess_threshold=args.latent_refresh_ess_threshold,
         block_size=args.block_size,
         alpha_ramp_tokens=args.alpha_ramp_tokens,
         min_new_tokens=args.min_new_tokens,
-        append_eos_to_observed=args.append_eos_to_observed,
+        answer_template=args.answer_template,
+        append_eos_to_answer=args.append_eos_to_answer,
+        split_markers=tuple(
+            marker for marker in args.latent_split_markers.split(",") if marker
+        ),
+        store_latent_text_in_trace=args.store_latent_text_in_trace,
     )
-    result = run_alpha_mcmh_sampler(
+    result = run_latent_alpha_sampler(
         model,
         tokenizer,
-        observations,
+        prompted,
         cfg,
         seed=args.seed,
         progress=True,
